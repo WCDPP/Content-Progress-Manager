@@ -1,0 +1,1011 @@
+// =============================================
+// Content Progress Manager (Expo + TypeScript)
+// 初始可运行版项目骨架（使用 expo-router ）
+// 复制到本地 Expo 项目中即可运行
+// =============================================
+
+// ------------------------------
+// FILE: package.json
+// ------------------------------
+{
+  "name": "content-progress-expo",
+  "version": "0.1.0",
+  "private": true,
+  "main": "expo-router/entry",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "web": "expo start --web",
+    "lint": "echo 'add your linter here'"
+  },
+  "dependencies": {
+    "expo": "^51.0.0",
+    "expo-clipboard": "^6.0.1",
+    "expo-router": "^3.5.16",
+    "expo-status-bar": "~1.12.1",
+    "react": "18.2.0",
+    "react-native": "0.74.3",
+    "@react-native-async-storage/async-storage": "^1.23.1",
+    "zustand": "^4.5.2",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/react": "18.2.79",
+    "@types/react-native": "0.73.0",
+    "typescript": "5.4.5"
+  }
+}
+
+// ------------------------------
+// FILE: app.json
+// ------------------------------
+{
+  "expo": {
+    "name": "ContentProgress",
+    "slug": "content-progress",
+    "scheme": "contentprogress",
+    "plugins": ["expo-router"],
+    "ios": { "supportsTablet": true },
+    "android": { "adaptiveIcon": { "foregroundImage": "./assets/adaptive-icon.png", "backgroundColor": "#ffffff" } },
+    "web": { "bundler": "metro" },
+    "experiments": { "typedRoutes": true }
+  }
+}
+
+// ------------------------------
+// FILE: babel.config.js
+// ------------------------------
+module.exports = function (api) {
+  api.cache(true);
+  return {
+    presets: ['babel-preset-expo'],
+    plugins: ['expo-router/babel']
+  };
+};
+
+// ------------------------------
+// FILE: tsconfig.json
+// ------------------------------
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitReturns": true,
+    "skipLibCheck": true,
+    "target": "ES2020",
+    "moduleResolution": "Bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@/components/*": ["components/*"],
+      "@/store/*": ["store/*"],
+      "@/utils/*": ["utils/*"],
+      "@/types": ["types.ts"]
+    }
+  }
+}
+
+// ------------------------------
+// FILE: .gitignore
+// ------------------------------
+node_modules
+.expo
+.dist
+.DS_Store
+*.log
+build/
+.android/
+.ios/
+
+// ------------------------------
+// FILE: types.ts
+// ------------------------------
+export type ID = string;
+
+export interface Task {
+  id: ID;
+  title: string;
+  done: boolean;
+  note?: string;
+  createdAt: number;
+}
+
+export interface Level {
+  id: ID;
+  name: string;
+  note?: string;
+  tasks: Task[];
+  stuck?: boolean;
+  createdAt: number;
+  collapsed?: boolean;
+}
+
+export interface Project {
+  id: ID;
+  name: string;
+  note?: string;
+  levels: Level[];
+  archived?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Snapshot {
+  id: ID;
+  label: string;
+  createdAt: number;
+  state: { projects: Project[]; snapshots?: Snapshot[] };
+}
+
+// ------------------------------
+// FILE: utils/id.ts
+// ------------------------------
+export function uid(prefix = 'id'): string {
+  return `${prefix}_${Math.random().toString(36).slice(2, 8)}_${Date.now().toString(36)}`;
+}
+
+export function formatDate(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleString();
+}
+
+// ------------------------------
+// FILE: utils/progress.ts
+// ------------------------------
+import type { Level, Project } from '@/types';
+
+export function levelProgress(level: Level): number {
+  const total = level.tasks.length;
+  if (!total) return 0;
+  const done = level.tasks.filter((t) => t.done).length;
+  return Math.round((done / total) * 100);
+}
+
+export function projectProgress(project: Project): number {
+  const total = project.levels.length;
+  if (!total) return 0;
+  const avg = project.levels.reduce((acc, lv) => acc + levelProgress(lv), 0) / total;
+  return Math.round(avg);
+}
+
+export function overallProgress(projects: Project[]): number {
+  const active = projects.filter((p) => !p.archived);
+  if (!active.length) return 0;
+  const avg = active.reduce((acc, p) => acc + projectProgress(p), 0) / active.length;
+  return Math.round(avg);
+}
+
+// ------------------------------
+// FILE: store/useProgressStore.ts
+// ------------------------------
+import { create } from 'zustand';
+import { persist, createJSONStorage } from 'zustand/middleware';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { uid } from '@/utils/id';
+import { formatDate } from '@/utils/id';
+import { levelProgress, projectProgress } from '@/utils/progress';
+import type { Project, Level, Task, Snapshot, ID } from '@/types';
+
+const STORE_KEY = 'content_progress_store_v1';
+
+export interface ProgressState {
+  projects: Project[];
+  snapshots: Snapshot[];
+
+  // computed helpers
+  levelProgress: (lv: Level) => number;
+  projectProgress: (p: Project) => number;
+
+  // project ops
+  addProject: (data: { name: string; note?: string }) => ID;
+  updateProject: (id: ID, patch: Partial<Project>) => void;
+  removeProject: (id: ID) => void;
+
+  // level ops
+  addLevel: (projectId: ID, data: { name: string; note?: string }) => ID;
+  updateLevel: (projectId: ID, levelId: ID, patch: Partial<Level>) => void;
+  removeLevel: (projectId: ID, levelId: ID) => void;
+
+  // task ops
+  addTask: (projectId: ID, levelId: ID, title: string) => ID | null;
+  toggleTask: (projectId: ID, levelId: ID, taskId: ID) => void;
+  removeTask: (projectId: ID, levelId: ID, taskId: ID) => void;
+
+  // snapshots
+  captureSnapshot: (label?: string) => void;
+  restoreSnapshot: (snapshotId: ID) => void;
+  removeSnapshot: (snapshotId: ID) => void;
+
+  // import/export
+  exportData: () => string;
+  exportSnapshots: () => string;
+  importData: (json: string) => void;
+
+  // suggestion
+  suggestNext: () => { project: Project; level: Level; task: Task } | null;
+}
+
+export const useProgressStore = create<ProgressState>()(
+  persist(
+    (set, get) => ({
+      projects: [],
+      snapshots: [],
+
+      levelProgress,
+      projectProgress,
+
+      addProject: ({ name, note }) => {
+        const now = Date.now();
+        const proj: Project = {
+          id: uid('proj'),
+          name: name.trim() || '未命名项目',
+          note: note?.trim() || '',
+          levels: [],
+          archived: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        set((s) => ({ projects: [proj, ...s.projects] }));
+        return proj.id;
+      },
+
+      updateProject: (id, patch) => {
+        set((s) => ({
+          projects: s.projects.map((p) => (p.id === id ? { ...p, ...patch, updatedAt: Date.now() } : p)),
+        }));
+      },
+
+      removeProject: (id) => {
+        set((s) => ({ projects: s.projects.filter((p) => p.id !== id) }));
+      },
+
+      addLevel: (projectId, { name, note }) => {
+        const lv: Level = {
+          id: uid('lv'),
+          name: name.trim() || '未命名关卡',
+          note: note?.trim() || '',
+          tasks: [],
+          stuck: false,
+          createdAt: Date.now(),
+          collapsed: false,
+        };
+        set((s) => ({
+          projects: s.projects.map((p) => (p.id !== projectId ? p : { ...p, levels: [...p.levels, lv], updatedAt: Date.now() })),
+        }));
+        return lv.id;
+      },
+
+      updateLevel: (projectId, levelId, patch) => {
+        set((s) => ({
+          projects: s.projects.map((p) =>
+            p.id !== projectId
+              ? p
+              : {
+                  ...p,
+                  levels: p.levels.map((lv) => (lv.id === levelId ? { ...lv, ...patch } : lv)),
+                  updatedAt: Date.now(),
+                }
+          ),
+        }));
+      },
+
+      removeLevel: (projectId, levelId) => {
+        set((s) => ({
+          projects: s.projects.map((p) => (p.id !== projectId ? p : { ...p, levels: p.levels.filter((lv) => lv.id !== levelId), updatedAt: Date.now() })),
+        }));
+      },
+
+      addTask: (projectId, levelId, title) => {
+        if (!title?.trim()) return null;
+        const t: Task = { id: uid('task'), title: title.trim(), done: false, createdAt: Date.now(), note: '' };
+        set((s) => ({
+          projects: s.projects.map((p) =>
+            p.id !== projectId
+              ? p
+              : {
+                  ...p,
+                  levels: p.levels.map((lv) => (lv.id !== levelId ? lv : { ...lv, tasks: [...lv.tasks, t] })),
+                  updatedAt: Date.now(),
+                }
+          ),
+        }));
+        return t.id;
+      },
+
+      toggleTask: (projectId, levelId, taskId) => {
+        set((s) => ({
+          projects: s.projects.map((p) =>
+            p.id !== projectId
+              ? p
+              : {
+                  ...p,
+                  levels: p.levels.map((lv) =>
+                    lv.id !== levelId
+                      ? lv
+                      : { ...lv, tasks: lv.tasks.map((t) => (t.id !== taskId ? t : { ...t, done: !t.done })) }
+                  ),
+                  updatedAt: Date.now(),
+                }
+          ),
+        }));
+      },
+
+      removeTask: (projectId, levelId, taskId) => {
+        set((s) => ({
+          projects: s.projects.map((p) =>
+            p.id !== projectId
+              ? p
+              : { ...p, levels: p.levels.map((lv) => (lv.id !== levelId ? lv : { ...lv, tasks: lv.tasks.filter((t) => t.id !== taskId) })), updatedAt: Date.now() }
+          ),
+        }));
+      },
+
+      captureSnapshot: (label) => {
+        const snap: Snapshot = {
+          id: uid('snap'),
+          label: label || `存档 @ ${formatDate(Date.now())}`,
+          createdAt: Date.now(),
+          state: { projects: get().projects },
+        };
+        set((s) => ({ snapshots: [snap, ...s.snapshots] }));
+      },
+
+      restoreSnapshot: (snapshotId) => {
+        const snap = get().snapshots.find((s) => s.id === snapshotId);
+        if (!snap) return;
+        set(() => ({ projects: snap.state.projects }));
+      },
+
+      removeSnapshot: (snapshotId) => {
+        set((s) => ({ snapshots: s.snapshots.filter((x) => x.id !== snapshotId) }));
+      },
+
+      exportData: () => {
+        return JSON.stringify({ projects: get().projects }, null, 2);
+      },
+
+      exportSnapshots: () => {
+        return JSON.stringify(get().snapshots, null, 2);
+      },
+
+      importData: (json) => {
+        try {
+          const data = JSON.parse(json);
+          if (!data || typeof data !== 'object' || !Array.isArray(data.projects)) throw new Error('无效的 JSON');
+          set(() => ({ projects: data.projects }));
+        } catch (e) {
+          console.error(e);
+          throw e;
+        }
+      },
+
+      suggestNext: () => {
+        const projects = get().projects.filter((p) => !p.archived);
+        const sorted = [...projects].sort((a, b) => projectProgress(a) - projectProgress(b));
+        for (const p of sorted) {
+          const levels = [...p.levels].sort(
+            (a, b) => (a.stuck === b.stuck ? 0 : a.stuck ? 1 : -1) || a.createdAt - b.createdAt
+          );
+          for (const lv of levels) {
+            const task = lv.tasks.find((t) => !t.done);
+            if (task) return { project: p, level: lv, task };
+          }
+        }
+        return null;
+      },
+    }),
+    {
+      name: STORE_KEY,
+      storage: createJSONStorage(() => AsyncStorage),
+      partialize: (s) => ({ projects: s.projects, snapshots: s.snapshots }),
+    }
+  )
+);
+
+// ------------------------------
+// FILE: components/ProgressBar.tsx
+// ------------------------------
+import React from 'react';
+import { View, StyleSheet } from 'react-native';
+
+export function ProgressBar({ value }: { value: number }) {
+  const v = Math.max(0, Math.min(100, value || 0));
+  return (
+    <View style={styles.wrap} accessibilityRole="progressbar" accessibilityValue={{ now: v, min: 0, max: 100 }}>
+      <View style={[styles.bar, { width: `${v}%` }]} />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: {
+    height: 10,
+    backgroundColor: '#e5e7eb',
+    borderRadius: 999,
+    overflow: 'hidden',
+  },
+  bar: {
+    height: '100%',
+    backgroundColor: '#111827',
+  },
+});
+
+// ------------------------------
+// FILE: components/ModalSheet.tsx
+// ------------------------------
+import React from 'react';
+import { Modal, View, StyleSheet } from 'react-native';
+
+export function ModalSheet({ visible, onClose, children }: React.PropsWithChildren<{ visible: boolean; onClose: () => void }>) {
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <View style={styles.backdrop}>
+        <View style={styles.panel}>{children}</View>
+      </View>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.35)', justifyContent: 'flex-end' },
+  panel: { backgroundColor: 'white', padding: 16, borderTopLeftRadius: 16, borderTopRightRadius: 16, maxHeight: '85%' },
+});
+
+// ------------------------------
+// FILE: components/Form.tsx
+// ------------------------------
+import React from 'react';
+import { View, TextInput, Text, StyleSheet, Pressable } from 'react-native';
+
+export function LabeledInput({ label, value, onChangeText, placeholder, multiline }: { label?: string; value: string; onChangeText: (t: string) => void; placeholder?: string; multiline?: boolean }) {
+  return (
+    <View style={{ marginBottom: 12 }}>
+      {!!label && <Text style={styles.label}>{label}</Text>}
+      <TextInput
+        value={value}
+        onChangeText={onChangeText}
+        placeholder={placeholder}
+        style={[styles.input, multiline && { height: 100, textAlignVertical: 'top' }]}
+        multiline={multiline}
+      />
+    </View>
+  );
+}
+
+export function PrimaryButton({ title, onPress }: { title: string; onPress: () => void }) {
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => [styles.btn, pressed && { opacity: 0.85 }]}>
+      <Text style={styles.btnText}>{title}</Text>
+    </Pressable>
+  );
+}
+
+export function SecondaryButton({ title, onPress }: { title: string; onPress: () => void }) {
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => [styles.btnSecondary, pressed && { opacity: 0.85 }]}>
+      <Text style={styles.btnSecondaryText}>{title}</Text>
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  label: { fontSize: 12, color: '#6b7280', marginBottom: 6 },
+  input: { borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 10, backgroundColor: 'white' },
+  btn: { backgroundColor: '#111827', paddingVertical: 12, paddingHorizontal: 16, borderRadius: 10, alignItems: 'center' },
+  btnText: { color: 'white', fontWeight: '600' },
+  btnSecondary: { backgroundColor: '#f3f4f6', paddingVertical: 12, paddingHorizontal: 16, borderRadius: 10, alignItems: 'center' },
+  btnSecondaryText: { color: '#111827', fontWeight: '600' },
+});
+
+// ------------------------------
+// FILE: components/ProjectCard.tsx
+// ------------------------------
+import React, { useMemo } from 'react';
+import { View, Text, StyleSheet, Pressable } from 'react-native';
+import type { Project } from '@/types';
+import { projectProgress } from '@/utils/progress';
+import { ProgressBar } from '@/components/ProgressBar';
+
+export function ProjectCard({ project, onPress }: { project: Project; onPress?: () => void }) {
+  const p = useMemo(() => projectProgress(project), [project]);
+  const totalTasks = project.levels.reduce((acc, lv) => acc + lv.tasks.length, 0);
+  const doneTasks = project.levels.reduce((acc, lv) => acc + lv.tasks.filter((t) => t.done).length, 0);
+
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => [styles.card, pressed && { opacity: 0.9 }]}>
+      <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
+        <Text style={styles.title} numberOfLines={1}>
+          {project.name}
+        </Text>
+        {project.archived && <Text style={styles.badge}>已归档</Text>}
+      </View>
+      {!!project.note && (
+        <Text style={styles.note} numberOfLines={2}>
+          {project.note}
+        </Text>
+      )}
+      <View style={{ marginTop: 10 }}>
+        <ProgressBar value={p} />
+        <View style={styles.metaRow}>
+          <Text style={styles.meta}>完成度 {p}%</Text>
+          <Text style={styles.meta}>
+            任务 {doneTasks}/{totalTasks} ｜ 关卡 {project.levels.length}
+          </Text>
+        </View>
+      </View>
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: { backgroundColor: 'white', borderRadius: 12, padding: 14, borderWidth: 1, borderColor: '#e5e7eb' },
+  title: { fontSize: 16, fontWeight: '700', color: '#111827', flex: 1 },
+  note: { marginTop: 4, fontSize: 12, color: '#6b7280' },
+  metaRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 6 },
+  meta: { fontSize: 12, color: '#6b7280' },
+  badge: { color: '#111827', fontSize: 12, borderWidth: 1, borderColor: '#e5e7eb', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999 },
+});
+
+// ------------------------------
+// FILE: app/_layout.tsx
+// ------------------------------
+import React from 'react';
+import { Stack } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
+import { Platform } from 'react-native';
+
+export default function RootLayout() {
+  return (
+    <>
+      <StatusBar style={Platform.OS === 'ios' ? 'dark' : 'auto'} />
+      <Stack screenOptions={{ headerShadowVisible: false }}>
+        <Stack.Screen name="index" options={{ title: '存档式学习进度' }} />
+        <Stack.Screen name="project/[id]" options={{ title: '项目详情' }} />
+      </Stack>
+    </>
+  );
+}
+
+// ------------------------------
+// FILE: app/index.tsx
+// ------------------------------
+import React, { useMemo, useState } from 'react';
+import { View, Text, StyleSheet, FlatList, Switch, Alert } from 'react-native';
+import { Link, useRouter } from 'expo-router';
+import * as Clipboard from 'expo-clipboard';
+import { useProgressStore } from '@/store/useProgressStore';
+import { overallProgress } from '@/utils/progress';
+import { ProjectCard } from '@/components/ProjectCard';
+import { ProgressBar } from '@/components/ProgressBar';
+import { ModalSheet } from '@/components/ModalSheet';
+import { LabeledInput, PrimaryButton, SecondaryButton } from '@/components/Form';
+
+export default function HomeScreen() {
+  const router = useRouter();
+  const {
+    projects,
+    snapshots,
+    addProject,
+    captureSnapshot,
+    removeSnapshot,
+    restoreSnapshot,
+    exportData,
+    exportSnapshots,
+    importData,
+    suggestNext,
+  } = useProgressStore();
+
+  const [showArchived, setShowArchived] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [snapOpen, setSnapOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+
+  const [newName, setNewName] = useState('');
+  const [newNote, setNewNote] = useState('');
+  const [importText, setImportText] = useState('');
+
+  const list = useMemo(() => (showArchived ? projects : projects.filter((p) => !p.archived)), [projects, showArchived]);
+  const overall = useMemo(() => overallProgress(projects), [projects]);
+
+  return (
+    <FlatList
+      contentContainerStyle={styles.container}
+      data={list}
+      keyExtractor={(item) => item.id}
+      ListHeaderComponent={
+        <View style={{ gap: 12 }}>
+          <Text style={styles.h1}>存档式学习进度管理器</Text>
+          <Text style={styles.sub}>内容导向 · 无惩罚 · 断点续学（像单机游戏一样）</Text>
+          <View style={styles.card}>
+            <Text style={styles.h2}>全局进度</Text>
+            <ProgressBar value={overall} />
+            <View style={styles.rowBetween}>
+              <Text style={styles.meta}>平均完成度</Text>
+              <Text style={styles.metaBold}>{overall}%</Text>
+            </View>
+            <View style={[styles.rowBetween, { marginTop: 10 }]}>
+              <View style={styles.rowCenter}>
+                <Text style={styles.meta}>显示归档项目</Text>
+                <Switch value={showArchived} onValueChange={setShowArchived} />
+              </View>
+              <SecondaryButton
+                title="随机下一步"
+                onPress={() => {
+                  const next = suggestNext();
+                  if (!next) return Alert.alert('提示', '暂无待办任务，请先添加。');
+                  Alert.alert('建议下一步', `『${next.project.name} / ${next.level.name}』 → ${next.task.title}`);
+                }}
+              />
+            </View>
+            <View style={{ height: 8 }} />
+            <View style={{ gap: 8 }}>
+              <PrimaryButton title="新建项目" onPress={() => setCreateOpen(true)} />
+              <SecondaryButton title="存档（全局）" onPress={() => captureSnapshot()} />
+              <SecondaryButton title="管理存档 / 导出" onPress={() => setSnapOpen(true)} />
+              <SecondaryButton title="导入数据（粘贴 JSON）" onPress={() => setImportOpen(true)} />
+            </View>
+          </View>
+        </View>
+      }
+      renderItem={({ item }) => (
+        <View style={{ marginTop: 12 }}>
+          <ProjectCard project={item} onPress={() => router.push(`/project/${item.id}`)} />
+        </View>
+      )}
+      ListEmptyComponent={<Text style={styles.empty}>还没有项目，先创建一个吧～</Text>}
+    />
+  );
+
+  // Modals below
+}
+
+// Create Project Modal
+function CreateProjectModal({ visible, onClose, onSubmit }: { visible: boolean; onClose: () => void; onSubmit: (data: { name: string; note?: string }) => void }) {
+  const [name, setName] = useState('');
+  const [note, setNote] = useState('');
+  return (
+    <ModalSheet visible={visible} onClose={onClose}>
+      <Text style={styles.h2}>新建项目</Text>
+      <LabeledInput label="项目名称" value={name} onChangeText={setName} placeholder="例如：N3 词汇、微积分极限、论文A初稿" />
+      <LabeledInput label="备注（可选）" value={note} onChangeText={setNote} placeholder="后续读档的提示信息" multiline />
+      <PrimaryButton
+        title="创建"
+        onPress={() => {
+          if (!name.trim()) return;
+          onSubmit({ name, note });
+          setName('');
+          setNote('');
+        }}
+      />
+    </ModalSheet>
+  );
+}
+
+// Snapshots Modal
+function SnapshotModal({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+  const { snapshots, restoreSnapshot, removeSnapshot, exportData, exportSnapshots } = useProgressStore();
+
+  return (
+    <ModalSheet visible={visible} onClose={onClose}>
+      <Text style={styles.h2}>存档管理</Text>
+      <View style={{ gap: 8, marginBottom: 12 }}>
+        <SecondaryButton
+          title="复制当前进度 JSON"
+          onPress={async () => {
+            await Clipboard.setStringAsync(exportData());
+            Alert.alert('已复制', '当前进度 JSON 已复制到剪贴板');
+          }}
+        />
+        <SecondaryButton
+          title="复制所有存档 JSON"
+          onPress={async () => {
+            await Clipboard.setStringAsync(exportSnapshots());
+            Alert.alert('已复制', '所有存档 JSON 已复制到剪贴板');
+          }}
+        />
+      </View>
+      {snapshots.length === 0 ? (
+        <Text style={styles.meta}>暂无存档，点击主页的“存档（全局）”创建一个。</Text>
+      ) : (
+        <View style={{ gap: 8 }}>
+          {snapshots.map((s) => (
+            <View key={s.id} style={styles.snapRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.snapTitle}>{s.label}</Text>
+                <Text style={styles.meta}>{new Date(s.createdAt).toLocaleString()}</Text>
+              </View>
+              <View style={{ gap: 6 }}>
+                <SecondaryButton title="回到这里" onPress={() => restoreSnapshot(s.id)} />
+                <SecondaryButton title="删除" onPress={() => removeSnapshot(s.id)} />
+              </View>
+            </View>
+          ))}
+        </View>
+      )}
+    </ModalSheet>
+  );
+}
+
+// Import Modal
+function ImportModal({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+  const { importData } = useProgressStore();
+  const [text, setText] = useState('');
+  return (
+    <ModalSheet visible={visible} onClose={onClose}>
+      <Text style={styles.h2}>导入数据</Text>
+      <LabeledInput label="将 JSON 粘贴到这里" value={text} onChangeText={setText} multiline />
+      <PrimaryButton
+        title="导入"
+        onPress={() => {
+          try {
+            importData(text);
+            Alert.alert('成功', '已导入进度');
+            setText('');
+          } catch (e: any) {
+            Alert.alert('失败', e?.message || '无效 JSON');
+          }
+        }}
+      />
+    </ModalSheet>
+  );
+}
+
+// ------------------------------
+// FILE: app/project/[id].tsx
+// ------------------------------
+import React, { useMemo, useState } from 'react';
+import { View, Text, StyleSheet, FlatList, Alert, TextInput, Pressable } from 'react-native';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useProgressStore } from '@/store/useProgressStore';
+import { ProgressBar } from '@/components/ProgressBar';
+import { levelProgress, projectProgress } from '@/utils/progress';
+import type { Level } from '@/types';
+
+export default function ProjectScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
+  const {
+    projects,
+    updateProject,
+    addLevel,
+    updateLevel,
+    removeLevel,
+    addTask,
+    toggleTask,
+    removeTask,
+  } = useProgressStore();
+
+  const project = projects.find((p) => p.id === id);
+  const progress = useMemo(() => (project ? projectProgress(project) : 0), [project]);
+
+  const [editingName, setEditingName] = useState(project?.name || '');
+  const [editingNote, setEditingNote] = useState(project?.note || '');
+
+  if (!project) return <Text style={styles.empty}>项目不存在或已被删除。</Text>;
+
+  return (
+    <FlatList
+      contentContainerStyle={styles.container}
+      data={project.levels}
+      keyExtractor={(lv) => lv.id}
+      ListHeaderComponent={
+        <View style={{ gap: 10 }}>
+          <Text style={styles.h1}>项目</Text>
+          <View style={styles.card}>
+            <TextInput
+              value={editingName}
+              onChangeText={setEditingName}
+              onEndEditing={() => updateProject(project.id, { name: editingName })}
+              style={styles.titleInput}
+              placeholder="项目名称"
+            />
+            <TextInput
+              value={editingNote}
+              onChangeText={setEditingNote}
+              onEndEditing={() => updateProject(project.id, { note: editingNote })}
+              style={styles.noteInput}
+              placeholder="备注…（用于长间隔后快速读档）"
+              multiline
+            />
+            <View style={{ gap: 8 }}>
+              <ProgressBar value={progress} />
+              <View style={styles.rowBetween}>
+                <Text style={styles.meta}>完成度 {progress}%</Text>
+                <Pressable
+                  onPress={() => updateProject(project.id, { archived: !project.archived })}
+                  style={({ pressed }) => [styles.badgeBtn, pressed && { opacity: 0.9 }]}
+                >
+                  <Text style={styles.badgeText}>{project.archived ? '取消归档' : '归档项目'}</Text>
+                </Pressable>
+              </View>
+              <Pressable
+                onPress={() => {
+                  const name = `新关卡 ${project.levels.length + 1}`;
+                  addLevel(project.id, { name });
+                }}
+                style={({ pressed }) => [styles.addBtn, pressed && { opacity: 0.9 }]}
+              >
+                <Text style={styles.addBtnText}>+ 添加关卡</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      }
+      renderItem={({ item }) => <LevelCard level={item} projectId={project.id} onUpdate={updateLevel} onRemove={removeLevel} onAddTask={addTask} onToggleTask={toggleTask} onRemoveTask={removeTask} />}
+      ListFooterComponent={<View style={{ height: 24 }} />}
+    />
+  );
+}
+
+function LevelCard({ level, projectId, onUpdate, onRemove, onAddTask, onToggleTask, onRemoveTask }: {
+  level: Level;
+  projectId: string;
+  onUpdate: (projectId: string, levelId: string, patch: Partial<Level>) => void;
+  onRemove: (projectId: string, levelId: string) => void;
+  onAddTask: (projectId: string, levelId: string, title: string) => void;
+  onToggleTask: (projectId: string, levelId: string, taskId: string) => void;
+  onRemoveTask: (projectId: string, levelId: string, taskId: string) => void;
+}) {
+  const p = levelProgress(level);
+  const [newTask, setNewTask] = useState('');
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.rowBetween}>
+        <Text style={styles.h2}>{level.name}</Text>
+        <Pressable onPress={() => onUpdate(projectId, level.id, { stuck: !level.stuck })} style={({ pressed }) => [styles.badgeBtn, pressed && { opacity: 0.9 }]}>
+          <Text style={[styles.badgeText, level.stuck && { color: '#b91c1c', borderColor: '#fecaca' }]}>{level.stuck ? '取消卡关' : '标记卡关'}</Text>
+        </Pressable>
+      </View>
+      {!!level.note && <Text style={styles.meta}>{level.note}</Text>}
+      <View style={{ marginVertical: 8 }}>
+        <ProgressBar value={p} />
+        <Text style={styles.meta}>完成度 {p}% ｜ 任务 {level.tasks.filter((t) => t.done).length}/{level.tasks.length}</Text>
+      </View>
+      {level.tasks.length === 0 ? (
+        <Text style={styles.meta}>还没有任务。把最小可执行步骤拆出来：做5道题、改1段话、查3个例句……</Text>
+      ) : (
+        <View style={{ gap: 6 }}>
+          {level.tasks.map((t) => (
+            <View key={t.id} style={styles.taskRow}>
+              <Pressable onPress={() => onToggleTask(projectId, level.id, t.id)} style={({ pressed }) => [styles.checkbox, t.done && styles.checkboxOn, pressed && { opacity: 0.9 }]}>
+                {/** visual only */}
+              </Pressable>
+              <Text style={[styles.taskText, t.done && styles.taskDone]}>{t.title}</Text>
+              <Pressable onPress={() => onRemoveTask(projectId, level.id, t.id)} style={({ pressed }) => [styles.delBtn, pressed && { opacity: 0.8 }]}>
+                <Text style={{ color: '#b91c1c', fontWeight: '600' }}>删除</Text>
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      )}
+      <View style={styles.addTaskRow}>
+        <TextInput value={newTask} onChangeText={setNewTask} placeholder="+ 新任务（最小步骤）" style={styles.input} onSubmitEditing={() => { if (newTask.trim()) { onAddTask(projectId, level.id, newTask); setNewTask(''); } }} />
+        <Pressable onPress={() => { if (newTask.trim()) { onAddTask(projectId, level.id, newTask); setNewTask(''); } }} style={({ pressed }) => [styles.addBtn, pressed && { opacity: 0.9 }]}>
+          <Text style={styles.addBtnText}>添加</Text>
+        </Pressable>
+      </View>
+      <Pressable onPress={() => onRemove(projectId, level.id)} style={({ pressed }) => [styles.delBtn, pressed && { opacity: 0.8 }, { alignSelf: 'flex-end', marginTop: 8 }]}>
+        <Text style={{ color: '#b91c1c', fontWeight: '600' }}>删除关卡</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+// ------------------------------
+// FILE: styles (shared inline)
+// ------------------------------
+const styles = StyleSheet.create({
+  container: { padding: 16, backgroundColor: '#fafafa' },
+  h1: { fontSize: 22, fontWeight: '800', color: '#111827' },
+  h2: { fontSize: 16, fontWeight: '700', color: '#111827' },
+  sub: { color: '#6b7280', marginTop: 2 },
+  card: { backgroundColor: 'white', borderRadius: 12, padding: 14, borderWidth: 1, borderColor: '#e5e7eb', marginTop: 10 },
+  rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  rowCenter: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  meta: { fontSize: 12, color: '#6b7280' },
+  metaBold: { fontSize: 12, color: '#111827', fontWeight: '700' },
+  empty: { textAlign: 'center', color: '#6b7280', marginTop: 40 },
+
+  // index specific
+  snapRow: { flexDirection: 'row', gap: 10, alignItems: 'center', padding: 10, borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 10 },
+  snapTitle: { fontWeight: '700', color: '#111827' },
+
+  // project
+  titleInput: { fontSize: 18, fontWeight: '800', color: '#111827', borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 10, padding: 10 },
+  noteInput: { fontSize: 14, color: '#111827', borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 10, padding: 10, marginTop: 8, minHeight: 80, textAlignVertical: 'top' },
+  addBtn: { backgroundColor: '#111827', paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, alignItems: 'center' },
+  addBtnText: { color: 'white', fontWeight: '700' },
+  badgeBtn: { paddingVertical: 6, paddingHorizontal: 10, borderRadius: 999, borderWidth: 1, borderColor: '#e5e7eb' },
+  badgeText: { color: '#111827', fontSize: 12, fontWeight: '600' },
+
+  // level
+  taskRow: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 8, borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 10 },
+  checkbox: { width: 20, height: 20, borderRadius: 4, borderWidth: 2, borderColor: '#d1d5db' },
+  checkboxOn: { backgroundColor: '#111827', borderColor: '#111827' },
+  taskText: { flex: 1, color: '#111827' },
+  taskDone: { textDecorationLine: 'line-through', color: '#9ca3af' },
+  addTaskRow: { flexDirection: 'row', gap: 8, marginTop: 10 },
+  input: { flex: 1, borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, backgroundColor: 'white' },
+  delBtn: { paddingVertical: 8, paddingHorizontal: 10, borderRadius: 10, backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fee2e2' },
+});
+
+// ------------------------------
+// FILE: README.md
+// ------------------------------
+# Content Progress Manager (Expo + TypeScript)
+
+**内容导向 · 单机存档 · 断点续学** 的开源移动端应用（初版）。
+
+- 技术栈：Expo + TypeScript + expo-router + Zustand + AsyncStorage
+- 功能：项目/关卡/任务、百分比进度、随机下一步、全局存档、导入导出（剪贴板）
+
+## 快速开始
+```bash
+# 1) 创建 Expo 项目（TypeScript 模板）
+npx create-expo-app@latest content-progress -t expo-template-blank-typescript
+cd content-progress
+
+# 2) 安装依赖
+npm i expo-router @react-native-async-storage/async-storage zustand zod expo-clipboard
+
+# 3) 覆盖/新增本仓库提供的文件（app/, components/, store/, utils/, types.ts, app.json, babel.config.js, tsconfig.json, package.json 等）
+#    可直接复制粘贴本代码到对应路径。
+
+# 4) 启动
+npm run start
+```
+
+> **导入导出：** 在首页“管理存档 / 导出”里可以**复制 JSON** 到剪贴板；“导入数据”可把 JSON 粘贴回去。
+
+## 项目结构
+```
+app/
+  _layout.tsx            # expo-router Stack
+  index.tsx              # 项目列表 + 全局进度
+  project/[id].tsx       # 项目详情（关卡/任务）
+components/
+  ProgressBar.tsx
+  ProjectCard.tsx
+  ModalSheet.tsx
+  Form.tsx
+store/
+  useProgressStore.ts    # Zustand + AsyncStorage 持久化
+utils/
+  id.ts, progress.ts
+types.ts
+```
+
+## 设计与约定
+- **无惩罚设计**：可随时“存档/读档”，放下不罚，回来不难。
+- **进度计算**：关卡=任务完成度；项目=关卡平均；全局=所有活动项目的平均。
+- **建议下一步**：选择完成度最低的项目中，非卡关且最早创建的关卡的首个未完成任务。
+
+## 许可证
+MIT
+
+// ------------------------------
+// FILE: LICENSE (MIT)
+// ------------------------------
+MIT License
+
+Copyright (c) 2025 Content Progress
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
